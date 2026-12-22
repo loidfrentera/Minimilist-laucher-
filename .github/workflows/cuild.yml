@@ -1,0 +1,259 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v5
+        with: { gradle-version: '8.9' }
+      - name: Write the launcher source
+        run: |
+          mkdir -p app/src/main/java/com/ekagra/launcher/ app/src/main/res/xml app/src/main/res/values
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Ekagra"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.ekagra.launcher"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.ekagra.launcher"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries><intent>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+              </intent></queries>
+              <application android:label="Ekagra" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.HOME" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".LockService" android:exported="false" android:label="Ekagra double-tap lock"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/lock_service" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/ekagra/launcher/MainActivity.kt <<'EOF'
+          package com.ekagra.launcher
+
+          import android.accessibilityservice.AccessibilityService
+          import android.app.*
+          import android.os.Build
+          import android.provider.Settings
+          import android.view.GestureDetector
+          import android.view.MotionEvent
+          import android.content.Intent
+          import android.content.pm.ApplicationInfo
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.os.CountDownTimer
+          import android.text.Editable
+          import android.text.TextWatcher
+          import android.view.View
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.*
+          import java.time.LocalDate
+          import java.time.temporal.ChronoUnit
+
+          class MainActivity : Activity() {
+              private val prefs by lazy { getSharedPreferences("ekagra", MODE_PRIVATE) }
+              private var searching = false
+              private val ink = Color.rgb(237, 237, 237)
+              private val dim = Color.rgb(125, 125, 125)
+
+              // Paused by default (games are too). Long-press any app to change.
+              private val distractors = setOf("com.instagram.android", "com.google.android.youtube", "com.snapchat.android",
+                  "com.facebook.katana", "com.twitter.android", "com.reddit.frontpage", "com.netflix.mediaclient", "com.discord")
+
+              override fun onResume() { super.onResume(); showHome() }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() { if (searching) showHome() }
+
+              private fun showHome() {
+                  searching = false
+                  val root = column()
+                  root.setOnTouchListener { _, e -> doubleTap.onTouchEvent(e) }
+                  root.addView(clock("HH:mm", "h:mm", 76f, ink).apply { typeface = Typeface.create("sans-serif-thin", Typeface.NORMAL) })
+                  root.addView(clock("EEEE, d MMMM", "EEEE, d MMMM", 16f, dim))
+                  root.addView(label(countdown(), 16f, ink).apply { setOnClickListener { pickDate() } })
+                  root.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f))
+                  val pins = favorites().mapNotNull { p -> appName(p)?.let { it to p } }.sortedBy { it.first }
+                  if (pins.isEmpty()) root.addView(label("Search for an app, then long-press to pin it.", 14f, dim))
+                  pins.forEach { root.addView(appRow(it.first, it.second)) }
+                  root.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f))
+                  root.addView(label("search", 16f, dim).apply { setOnClickListener { showSearch() } })
+                  setContentView(root)
+              }
+
+              // Nothing is listed until you type: no scrolling, no browsing.
+              private fun showSearch() {
+                  searching = true
+                  val root = column()
+                  val list = column().apply { setPadding(0, 0, 0, 0) }
+                  val apps = packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                      .map { it.loadLabel(packageManager).toString() to it.activityInfo.packageName }
+                      .filter { it.second != packageName }.distinctBy { it.second }.sortedBy { it.first.lowercase() }
+                  val box = EditText(this).apply { hint = "type an app name"; setTextColor(ink); setHintTextColor(dim); setSingleLine() }
+                  box.addTextChangedListener(object : TextWatcher {
+                      override fun afterTextChanged(s: Editable) {
+                          list.removeAllViews()
+                          val q = s.toString().trim()
+                          if (q.isNotEmpty()) apps.filter { it.first.contains(q, true) }.take(5)
+                              .forEach { list.addView(appRow(it.first, it.second)) }
+                      }
+                      override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                      override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                  })
+                  root.addView(box)
+                  root.addView(list)
+                  setContentView(root)
+                  box.requestFocus()
+                  box.post { getSystemService(InputMethodManager::class.java).showSoftInput(box, 0) }
+              }
+
+              private fun appRow(name: String, pkg: String) = label(name, 24f, ink).apply {
+                  setOnClickListener { open(pkg) }
+                  setOnLongClickListener { options(name, pkg); true }
+              }
+
+              private fun open(pkg: String) {
+                  val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return
+                  if (isSlow(pkg)) pause("Open") { startActivity(intent) } else startActivity(intent)
+              }
+
+              private fun options(name: String, pkg: String) {
+                  val pins = favorites()
+                  val pinned = pkg in pins
+                  val items = arrayOf(if (pinned) "Unpin" else "Pin to home", if (isSlow(pkg)) "Remove 10s pause" else "Add 10s pause")
+                  AlertDialog.Builder(this).setTitle(name).setItems(items) { _, i ->
+                      if (i == 0) {
+                          if (!pinned && pins.size >= 5) Toast.makeText(this, "5 pins max. Unpin one first.", Toast.LENGTH_SHORT).show()
+                          else {
+                              prefs.edit().putStringSet("fav", if (pinned) pins - pkg else pins + pkg).apply()
+                              if (!searching) showHome()
+                          }
+                      } else if (isSlow(pkg)) pause("Remove pause") { setSlow(pkg, false) } // removing it costs a pause too
+                      else setSlow(pkg, true)
+                  }.show()
+              }
+
+              private fun pause(action: String, then: () -> Unit) {
+                  val note = if (prefs.contains("exam")) countdown() else ""
+                  val dialog = AlertDialog.Builder(this).setTitle("Do you need this right now?").setMessage(note)
+                      .setNegativeButton("No, go back", null)
+                      .setPositiveButton(action) { _, _ -> then() }.show()
+                  val ok = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                  ok.isEnabled = false
+                  val timer = object : CountDownTimer(10_000, 200) {
+                      override fun onTick(ms: Long) { dialog.setMessage("Take a breath. ${ms / 1000 + 1}\n\n$note") }
+                      override fun onFinish() { dialog.setMessage(note); ok.isEnabled = true }
+                  }.start()
+                  dialog.setOnDismissListener { timer.cancel() }
+              }
+
+              // Double-tap empty home space to lock (Android 9+).
+              private val doubleTap by lazy {
+                  GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+                      override fun onDown(e: MotionEvent) = true
+                      override fun onDoubleTap(e: MotionEvent): Boolean { lock(); return true }
+                  })
+              }
+
+              private fun lock() {
+                  if (Build.VERSION.SDK_INT < 28) {
+                      Toast.makeText(this, "Double-tap lock needs Android 9 or newer.", Toast.LENGTH_SHORT).show()
+                  } else if (LockService.instance?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN) != true) {
+                      AlertDialog.Builder(this).setTitle("Turn on double-tap lock")
+                          .setMessage("In Accessibility, turn on Ekagra double-tap lock.\n\nIf Android blocks it: Settings → Apps → Ekagra → ⋮ → Allow restricted settings, then try again.")
+                          .setPositiveButton("Open settings") { _, _ -> startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                          .setNegativeButton("Cancel", null).show()
+                  }
+              }
+
+              private fun countdown(): String {
+                  val day = prefs.getLong("exam", -1)
+                  if (day < 0) return "Set your JEE date"
+                  val left = ChronoUnit.DAYS.between(LocalDate.now(), LocalDate.ofEpochDay(day))
+                  return when { left > 1 -> "$left days to JEE"; left == 1L -> "JEE is tomorrow"; left == 0L -> "JEE is today"; else -> "Set your next exam date" }
+              }
+
+              private fun pickDate() {
+                  val t = LocalDate.now()
+                  DatePickerDialog(this, { _, y, m, d ->
+                      prefs.edit().putLong("exam", LocalDate.of(y, m + 1, d).toEpochDay()).apply()
+                      showHome()
+                  }, t.year, t.monthValue - 1, t.dayOfMonth).show()
+              }
+
+              private fun appInfo(p: String) = runCatching { packageManager.getApplicationInfo(p, 0) }.getOrNull()
+              private fun appName(p: String) = appInfo(p)?.let { packageManager.getApplicationLabel(it).toString() }
+              private fun favorites() = prefs.getStringSet("fav", emptySet())!!.filter { appInfo(it) != null }.toSet()
+              private fun isSlow(p: String) = prefs.getBoolean("slow:$p", p in distractors || appInfo(p)?.category == ApplicationInfo.CATEGORY_GAME)
+              private fun setSlow(p: String, on: Boolean) = prefs.edit().putBoolean("slow:$p", on).apply()
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun column() = LinearLayout(this).apply {
+                  orientation = LinearLayout.VERTICAL
+                  setBackgroundColor(Color.BLACK)
+                  setPadding(dp(32), dp(48), dp(32), dp(24))
+              }
+              private fun label(s: String, size: Float, color: Int) = TextView(this).apply {
+                  text = s; textSize = size; setTextColor(color); setPadding(0, dp(10), 0, dp(10))
+              }
+              private fun clock(f24: String, f12: String, size: Float, color: Int) = TextClock(this).apply {
+                  format24Hour = f24; format12Hour = f12; textSize = size; setTextColor(color)
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/ekagra/launcher/LockService.kt <<'EOF'
+          package com.ekagra.launcher
+
+          import android.accessibilityservice.AccessibilityService
+          import android.view.accessibility.AccessibilityEvent
+
+          class LockService : AccessibilityService() {
+              companion object { var instance: LockService? = null }
+              override fun onServiceConnected() { instance = this }
+              override fun onDestroy() { instance = null; super.onDestroy() }
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+          }
+          EOF
+          cat > app/src/main/res/xml/lock_service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canRetrieveWindowContent="false"
+              android:description="@string/lock_desc" />
+          EOF
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="lock_desc">Used only to lock the phone when you double-tap the home screen. It cannot read your screen.</string>
+          </resources>
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v5
+        with: { name: ekagra-apk, path: app/build/outputs/apk/debug/app-debug.apk }
